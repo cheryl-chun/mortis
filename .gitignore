@@ -1,0 +1,11 @@
+# Local model files, generated conversion scripts and downloaded tools
+/artifacts/
+
+# Build outputs and Python environments
+/build/
+/.venv/
+__pycache__/
+*.py[cod]
+
+# Editor-local settings
+/.vscode/
