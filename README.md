@@ -546,3 +546,126 @@ graph.operands[1] → 名称为 "1" 的 Operand
 上面操作数的名称恰好与数组下标相同，但名称本质上是字符串。其他模型可能使用不同名称，应该使用 `get_operand(name)` 按名称查找。
 
 四个类分别回答了四个问题：Operator 描述执行什么操作，Operand 描述张量如何在节点之间传递，Parameter 描述操作的配置，Attribute 保存操作需要的权重。Graph 将这些对象组织成整张计算图。
+
+# Runtime 运行时类型
+
+PNNX IR 用于描述模型文件；`mortis` 命名空间中的 `Runtime*` 类型用于保存运行时的节点、张量、配置和权重。统一入口为：
+
+```cpp
+#include "runtime/runtime_ir.hpp"
+```
+
+这些类型目前以头文件形式实现。使用 CMake 时链接 `mortis` 目标，可获得 IR、Tensor 以及所需依赖的包含路径和链接配置。
+
+| 类型 | 头文件（位于 include/runtime/） | 用途 |
+| --- | --- | --- |
+| RuntimeDataType | runtime_datatype.hpp | 张量与权重的数据类型 |
+| RuntimeParameter、RuntimeParameter* | runtime_parameter.hpp | 布尔、整数、浮点、字符串及数组配置 |
+| RuntimeAttribute | runtime_attribute.hpp | 权重形状、类型和原始字节 |
+| RuntimeOperand | runtime_operand.hpp | 操作数名称、形状和实际 Tensor 数据 |
+| RuntimeOperator | runtime_operator.hpp | 节点信息、连接、参数、权重和计算层引用 |
+
+## RuntimeParameter 配置转换
+
+`RuntimeParameter` 具有虚析构函数，`type` 标记配置类型；具体子类型用 `value` 保存数值。支持 Bool、Int、Float、String、IntArray、FloatArray 和 StringArray。
+
+```cpp
+pnnx::Parameter source(224);
+auto parameter = mortis::RuntimeParameter::FromPnnx(source);
+auto features = std::dynamic_pointer_cast<mortis::RuntimeParameterInt>(parameter);
+if (features) {
+    int in_features = features->value;  // 224
+}
+```
+
+`FromPnnx` 复制配置值；PNNX 的空参数转换为 Unknown 类型，未支持的参数类型抛出 `std::invalid_argument`。默认构造的具体参数值初始化为零、false 或空容器。
+
+## RuntimeAttribute 权重读取
+
+`weight_data` 保存原始字节，`shape` 保存形状，`type` 指定字节应如何解释。可从 PNNX 属性复制这些字段，然后调用 `get<T>()`：
+
+```cpp
+pnnx::Attribute source({2, 2}, {1.f, 2.f, 3.f, 4.f});
+mortis::RuntimeAttribute weight;
+weight.type = mortis::RuntimeDataType::kTypeFloat32;
+weight.shape.assign(source.shape.begin(), source.shape.end());
+weight.weight_data = source.data;
+
+std::vector<float> values = weight.get<float>();
+// values == {1.f, 2.f, 3.f, 4.f}
+```
+
+调用方应先检查来源属性的类型，再设置对应的 RuntimeDataType；此例已知来源为 float32。
+
+`get<T>()` 检查请求类型、非负维度以及形状元素数与字节数是否一致，通过 `memcpy` 返回独立的数据副本，不改变元素顺序。类型或尺寸不匹配抛出 `std::invalid_argument`，形状乘积溢出抛出 `std::overflow_error`。
+
+支持读取 `float`、`double`、`int32_t`、`int64_t`、`int16_t`、`int8_t` 和 `uint8_t`。Float16 目前只有枚举定义，尚无解码实现。空形状按一个标量处理，含零维度的形状对应零个元素。
+
+```cpp
+auto values = weight.get<float>(true);
+// 成功读取后清空 weight_data，保留 shape 和 type。
+```
+
+默认不会清空原始字节；读取失败也不会清空。清空后若再次读取非空权重，会因尺寸不一致而报错。
+
+## RuntimeOperand 张量数据
+
+`RuntimeOperand` 的主要成员：
+
+- `name`：操作数名称。
+- `shapes`：操作数的形状描述，不会自动创建 Tensor。
+- `datas`：`std::vector<std::shared_ptr<Tensor<float>>>`，保存实际张量，可用于存放各个样本的数据。
+- `type`：数据类型，默认为 Unknown。当前 `datas` 的 Tensor 元素类型固定为 float。
+
+## RuntimeOperator 节点与连接
+
+`RuntimeOperator` 用 `name` 和 `type` 标识节点，其余成员如下：
+
+| 成员 | 含义 |
+| --- | --- |
+| has_forward | 是否已完成前向计算，默认 false，需执行器维护 |
+| layer | 计算层引用；Layer 目前仅作前置声明 |
+| input_operands | 按名称查找输入操作数 |
+| input_operands_seq | 保留输入的原始顺序，允许同一个操作数重复出现 |
+| output_operands | 单个输出操作数 |
+| output_names | 输出连接名称列表，由构图逻辑填充 |
+| output_operators | 后续节点的名称到节点引用的映射 |
+| params | 配置名称到 RuntimeParameter 的映射 |
+| attribute | 权重名称到 RuntimeAttribute 的映射 |
+
+执行时应按 `input_operands_seq` 读取输入；`std::map` 的遍历顺序不能代表模型的输入顺序。成员间不会自动同步，构图时需要同时维护查找表、顺序列表与连接信息。
+
+## 构建与测试
+
+在项目根目录执行：
+
+```shell
+cmake -S . -B build/cmake
+cmake --build build/cmake -j2
+ctest --test-dir build/cmake --output-on-failure
+```
+
+只运行 Runtime 测试：
+
+```shell
+ctest --test-dir build/cmake -R '^runtime$' --output-on-failure
+# 或直接运行 Google Test，查看各个用例
+./build/cmake/test_runtime
+```
+
+测试位于 `test/test_runtime.cpp`，覆盖参数转换、权重读取与校验、读取后清空，以及重复输入引用的保存。
+
+当前 Runtime 提供数据结构和辅助接口，尚未实现从 PNNX Graph 自动构建运行时图、Tensor 自动分配、拓扑调度或算子计算。`RuntimeOperator` 目前只提供单输出字段，多输出支持需要进一步扩展。输出节点使用 shared_ptr 保存，构建含环连接时需考虑循环引用的释放问题。
+
+## BFS 拓扑排序
+
+`runtime/runtime_ir.hpp` 提供 `mortis::TopologicalSort(operators)`，传入包含整张图节点的 vector，返回按依赖排列的节点 vector。以 `output_operators` 为边，使用 Kahn 算法：统计入度，将零入度节点放入 FIFO 队列，每弹出一个节点便减少后继入度，新出现的零入度节点入队。平均时间和空间复杂度为 O(V + E)。
+
+```cpp
+std::vector<std::shared_ptr<mortis::RuntimeOperator>> nodes = {input, fc, output};
+auto execution_order = mortis::TopologicalSort(nodes);
+```
+
+上例的节点及 output_operators 连接需提前创建。排序不执行计算，也不修改连接或 has_forward。支持分支汇合、不连通子图和空图；同一前驱对同一后继的多个名称只计一次依赖。初始零入度节点按传入顺序入队，后继按 output_operators 的 map 顺序处理。
+
+空指针、重复节点或指向传入图外的连接抛出 std::invalid_argument；存在环（包括自环）抛出 std::runtime_error，不返回部分结果。运行时图自动构建和算子执行仍未实现。
