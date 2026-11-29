@@ -1,5 +1,6 @@
 #pragma once
 #include "runtime/runtime_operator.hpp"
+#include "runtime/ir.h"
 #include <queue>
 #include <stdexcept>
 #include <unordered_map>
@@ -46,4 +47,20 @@ inline std::vector<std::shared_ptr<RuntimeOperator>> TopologicalSort(
     throw std::runtime_error("Runtime graph contains a cycle");
   return result;
 }
+}
+
+namespace mortis {
+// Owns independent runtime metadata; tensors/layers are allocated by execution.
+class RuntimeGraph {
+ public:
+  void Build(const pnnx::Graph& graph);
+  void Load(const std::string& param_path, const std::string& bin_path);
+  const std::vector<std::shared_ptr<RuntimeOperator>>& operators() const { return operators_; }
+  const std::vector<std::shared_ptr<RuntimeOperator>>& execution_order() const { return order_; }
+  const std::map<std::string, std::shared_ptr<RuntimeOperand>>& operands() const { return operands_; }
+ private:
+  std::vector<std::shared_ptr<RuntimeOperator>> operators_;
+  std::vector<std::shared_ptr<RuntimeOperator>> order_;
+  std::map<std::string, std::shared_ptr<RuntimeOperand>> operands_;
+};
 }

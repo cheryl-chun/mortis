@@ -1,3 +1,4 @@
+#include "layer/abstract/param_layer.hpp"
 #include <algorithm>
 #include "runtime/runtime_ir.hpp"
 #include <gtest/gtest.h>
@@ -71,4 +72,84 @@ TEST(RuntimeTopology, InvalidGraphAndCycles) {
   a->output_operators.clear();
   a->output_operators["null"] = nullptr;
   EXPECT_THROW(mortis::TopologicalSort({a}), std::invalid_argument);
+}
+
+TEST(RuntimeGraph, BuildCopiesAndSharesOperands) {
+  mortis::RuntimeGraph runtime;
+  {
+    pnnx::Graph graph;
+    auto* input = graph.new_operator("pnnx.Input", "input");
+    auto* fc = graph.new_operator("nn.Linear", "fc");
+    auto* output = graph.new_operator("pnnx.Output", "output");
+    auto* x = graph.new_operand("x"); x->type = 1; x->shape = {1, 2};
+    auto* y = graph.new_operand("y"); y->type = 1; y->shape = {1, 1};
+    input->outputs = {x}; x->producer = input;
+    fc->inputs = {x, x}; fc->outputs = {y}; y->producer = fc;
+    output->inputs = {y};
+    fc->params["bias"] = pnnx::Parameter(true);
+    fc->attrs["weight"] = pnnx::Attribute({1, 2}, {2.f, 3.f});
+    runtime.Build(graph);
+    EXPECT_EQ(runtime.operators()[1]->input_operands_seq[0], runtime.operators()[0]->output_operands);
+    EXPECT_EQ(runtime.operators()[1]->input_operands_seq.size(), 2u);
+    fc->inputs = {y};
+    EXPECT_THROW(runtime.Build(graph), std::runtime_error);
+    EXPECT_EQ(runtime.operators().size(), 3u);
+  }
+  ASSERT_EQ(runtime.execution_order().size(), 3u);
+  EXPECT_EQ(runtime.execution_order()[2]->name, "output");
+  EXPECT_EQ(runtime.operators()[1]->attribute.at("weight")->get<float>(), (std::vector<float>{2.f, 3.f}));
+}
+TEST(RuntimeGraph, RejectInvalidAndAllowEmpty) {
+  mortis::RuntimeGraph runtime;
+  pnnx::Graph graph;
+  auto* op = graph.new_operator("input", "a");
+  op->inputs.push_back(nullptr);
+  EXPECT_THROW(runtime.Build(graph), std::invalid_argument);
+  op->inputs.clear();
+  runtime.Build(graph);
+  EXPECT_THROW(runtime.Load("/nonexistent/mortis.param", "/nonexistent/mortis.bin"), std::runtime_error);
+  EXPECT_EQ(runtime.operators().size(), 1u);
+  graph.clear(); runtime.Build(graph);
+  EXPECT_TRUE(runtime.execution_order().empty());
+}
+
+// A minimal implementation verifies virtual dispatch without introducing a real operator.
+namespace {
+class TestLayer : public mortis::Layer {
+ public:
+  TestLayer() : Layer("test") {}
+  using Layer::Forward;
+  mortis::InferStatus Forward(const std::vector<mortis::sftensor>& inputs,
+                             std::vector<mortis::sftensor>& outputs) override {
+    outputs = inputs;
+    return mortis::InferStatus::kInferSuccess;
+  }
+};
+}
+TEST(Layer, NodeDispatchAndLifetime) {
+  auto node = std::make_shared<mortis::RuntimeOperator>();
+  auto layer = std::make_shared<TestLayer>();
+  node->layer = layer; layer->set_runtime_operator(node);
+  auto input = std::make_shared<mortis::RuntimeOperand>();
+  input->datas.push_back(std::make_shared<mortis::ftensor>(4));
+  node->input_operands_seq = {input};
+  node->output_operands = std::make_shared<mortis::RuntimeOperand>();
+  node->output_operands->datas.resize(1);
+  EXPECT_EQ(layer->Forward(), mortis::InferStatus::kInferSuccess);
+  EXPECT_EQ(node->output_operands->datas[0], input->datas[0]);
+  std::weak_ptr<mortis::RuntimeOperator> weak = node;
+  node.reset();
+  EXPECT_TRUE(weak.expired());
+}
+TEST(Layer, WeightInitializationAndFill) {
+  mortis::ParamLayer layer("parameters");
+  layer.set_weights(std::vector<float>{});
+  layer.set_bias(std::vector<float>{});
+  layer.InitWeightParam(2, 1, 2, 2);
+  layer.set_weights(std::vector<float>{1,2,3,4,5,6,7,8});
+  EXPECT_EQ(layer.weights()[0]->values(), (std::vector<float>{1,2,3,4}));
+  EXPECT_EQ(layer.weights()[1]->values(), (std::vector<float>{5,6,7,8}));
+  layer.InitBiasParam(1, 1, 1, 2);
+  layer.set_bias(std::vector<float>{2,3});
+  EXPECT_EQ(layer.bias()[0]->values(), (std::vector<float>{2,3}));
 }

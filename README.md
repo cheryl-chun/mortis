@@ -624,7 +624,7 @@ auto values = weight.get<float>(true);
 | 成员 | 含义 |
 | --- | --- |
 | has_forward | 是否已完成前向计算，默认 false，需执行器维护 |
-| layer | 计算层引用；Layer 目前仅作前置声明 |
+| layer | 计算层引用；Layer 提供前向计算接口 |
 | input_operands | 按名称查找输入操作数 |
 | input_operands_seq | 保留输入的原始顺序，允许同一个操作数重复出现 |
 | output_operands | 单个输出操作数 |
@@ -655,7 +655,7 @@ ctest --test-dir build/cmake -R '^runtime$' --output-on-failure
 
 测试位于 `test/test_runtime.cpp`，覆盖参数转换、权重读取与校验、读取后清空，以及重复输入引用的保存。
 
-当前 Runtime 提供数据结构和辅助接口，尚未实现从 PNNX Graph 自动构建运行时图、Tensor 自动分配、拓扑调度或算子计算。`RuntimeOperator` 目前只提供单输出字段，多输出支持需要进一步扩展。输出节点使用 shared_ptr 保存，构建含环连接时需考虑循环引用的释放问题。
+当前 Runtime 提供数据结构和辅助接口，已支持从 PNNX Graph 构建运行时图和 BFS 拓扑排序，尚未实现 Tensor 自动分配或算子计算。`RuntimeOperator` 目前只提供单输出字段，多输出支持需要进一步扩展。输出节点使用 shared_ptr 保存，构建含环连接时需考虑循环引用的释放问题。
 
 ## BFS 拓扑排序
 
@@ -668,4 +668,60 @@ auto execution_order = mortis::TopologicalSort(nodes);
 
 上例的节点及 output_operators 连接需提前创建。排序不执行计算，也不修改连接或 has_forward。支持分支汇合、不连通子图和空图；同一前驱对同一后继的多个名称只计一次依赖。初始零入度节点按传入顺序入队，后继按 output_operators 的 map 顺序处理。
 
-空指针、重复节点或指向传入图外的连接抛出 std::invalid_argument；存在环（包括自环）抛出 std::runtime_error，不返回部分结果。运行时图自动构建和算子执行仍未实现。
+空指针、重复节点或指向传入图外的连接抛出 std::invalid_argument；存在环（包括自环）抛出 std::runtime_error，不返回部分结果。运行时图构建见下节；算子执行尚未实现。
+
+## RuntimeGraph 计算图构建
+
+接口位于 `include/runtime/runtime_ir.hpp`，实现位于 `source/runtime/runtime_ir.cpp`，CMake 目标为 `mortis_runtime`（由 `mortis` 目标传递链接）。
+
+```cpp
+#include "runtime/runtime_ir.hpp"
+
+mortis::RuntimeGraph runtime;
+runtime.Load("artifacts/model.pnnx.param", "artifacts/model.pnnx.bin");
+// 已有 PNNX 图时也可以调用 runtime.Build(graph)。
+for (const auto& node : runtime.execution_order()) {
+    // 按依赖顺序访问节点；此处尚未执行计算。
+    const auto& name = node->name;
+}
+```
+
+构建分为以下步骤：
+
+1. 创建 RuntimeOperator，复制名称、类型、配置参数与权重。
+2. 为每个 PNNX Operand 创建唯一 RuntimeOperand，复制类型和形状。
+3. 根据节点 outputs 确认生产者，根据 inputs 建立输入列表和后继连接。同一个操作数在上下游共享同一对象；重复输入保留在 input_operands_seq 中，但节点依赖只统计一次。
+4. 用 BFS（Kahn 算法）统计入度并生成执行顺序，包含输入、输出标记节点和不连通子图。
+5. 全部成功后替换图状态；失败时抛出异常并保留之前成功构建的图。
+
+`operators()` 返回原始节点顺序，`execution_order()` 返回拓扑顺序，`operands()` 提供按名称查找操作数的映射。`output_names` 保存后继节点名称。连接根据 inputs/outputs 推导，不依赖 PNNX consumers 缓存。生产者必须属于当前图，且与 Operand::producer 一致。
+
+复制完成后可以销毁原 PNNX Graph，运行时元数据与权重仍有效。构建不会分配 Tensor、创建 Layer 或执行推理；datas 保持为空，has_forward 为 false。
+
+空节点、重复节点或名称、缺失生产者、非法连接、未知的已超出枚举范围的数据类型和多输出节点抛出 std::invalid_argument；加载失败或有环抛出 std::runtime_error。当前仅接受数据类型编号 0 到 8，Unknown 可作为占位类型，Float16 暂无权重解码支持。空图合法。
+
+验证：
+
+```shell
+cmake -S . -B build/cmake
+cmake --build build/cmake -j2
+ctest --test-dir build/cmake --output-on-failure
+./build/cmake/test_runtime --gtest_filter='RuntimeGraph.*'
+```
+
+测试覆盖参数与权重复制、共享操作数、重复输入、源图释放后的独立性、环检测、失败后保留旧图、非法输入和空图。
+
+## 算子基类（第五章）
+
+参考本地 `course5_layerfac` 的接口，保留原代码 MIT 许可说明，适配到 mortis 命名空间：
+
+- `layer/abstract/layer.hpp`：Layer 基类，包括名称、两种 Forward 接口和权重/偏置访问接口。
+- `layer/abstract/non_param_layer.hpp`：NonParamLayer 是 Layer 的别名，用于无权重算子。
+- `layer/abstract/param_layer.hpp`：ParamLayer 管理权重和偏置 Tensor，支持初始化空间、设置 Tensor 引用和按行主序填入连续 float 数组。
+- `status_code.hpp`：推理与参数解析状态码；配置类型枚举仍定义在 runtime_parameter.hpp，避免重复定义。
+
+节点通过 shared_ptr 持有 Layer，Layer 的 runtime_operator_ 通过 weak_ptr 指回节点，避免循环引用。绑定时调用 layer->set_runtime_operator(node)。无参 Forward() 按 input_operands_seq 顺序收集各输入的 datas，然后调用当前 Layer 的虚函数 Forward(inputs, outputs)，结果保存在节点 output_operands->datas 中。调用前需要准备输入及非空输出列表。
+
+与参考代码一致，基类不是纯虚类；未覆盖的计算或权重接口通过 LOG(FATAL) 报错。具体算子覆盖带输入输出的 Forward 即可；若需直接调用派生对象的无参重载，应添加 using Layer::Forward（通过 Layer 指针调用不需要）。ParamLayer 的连续数组设置要求先初始化参数空间，元素总数必须匹配；空参数空间允许设置空数组。
+
+此阶段只实现算子基类与参数管理，不自动创建具体算子或注册工厂，RuntimeGraph::Build 也不会自动绑定 layer。测试覆盖虚函数分派、节点引用释放以及权重和偏置填充。
