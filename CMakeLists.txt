@@ -20,6 +20,8 @@ target_include_directories(mortis_tensor PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR} ${ARMADILLO_INCLUDE_DIRS})
 target_link_libraries(mortis_tensor PUBLIC glog::glog ${ARMADILLO_LIBRARIES})
 add_library(mortis_runtime source/runtime/runtime_ir.cpp
+    source/layer/details/sigmoid.cpp
+    source/layer/abstract/layer_factory.cpp
     source/layer/abstract/layer.cpp
     source/layer/abstract/param_layer.cpp)
 target_link_libraries(mortis_runtime PUBLIC mortis_ir mortis_tensor)

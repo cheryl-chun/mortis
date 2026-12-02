@@ -1,3 +1,4 @@
+#include "layer/abstract/layer_factory.hpp"
 #include "layer/abstract/param_layer.hpp"
 #include <algorithm>
 #include "runtime/runtime_ir.hpp"
@@ -152,4 +153,56 @@ TEST(Layer, WeightInitializationAndFill) {
   layer.InitBiasParam(1, 1, 1, 2);
   layer.set_bias(std::vector<float>{2,3});
   EXPECT_EQ(layer.bias()[0]->values(), (std::vector<float>{2,3}));
+}
+
+namespace {
+mortis::ParseParameterAttrStatus CreateRegisteredTestLayer(
+    const std::shared_ptr<mortis::RuntimeOperator>&,
+    std::shared_ptr<mortis::Layer>& layer) {
+  layer = std::make_shared<TestLayer>();
+  return mortis::ParseParameterAttrStatus::kParameterAttrParseSuccess;
+}
+mortis::LayerRegistererWrapper test_registration("test.Registry", CreateRegisteredTestLayer);
+}
+TEST(LayerRegistry, CreateAndBind) {
+  auto op = std::make_shared<mortis::RuntimeOperator>();
+  op->type = "test.Registry";
+  auto layer = mortis::LayerRegisterer::CreateLayer(op);
+  ASSERT_NE(layer, nullptr);
+  EXPECT_EQ(layer->layer_name(), "test");
+  auto types = mortis::LayerRegisterer::layer_types();
+  EXPECT_NE(std::find(types.begin(), types.end(), op->type), types.end());
+  auto input = std::make_shared<mortis::RuntimeOperand>();
+  input->datas.push_back(std::make_shared<mortis::ftensor>(2));
+  op->input_operands_seq = {input};
+  op->output_operands = std::make_shared<mortis::RuntimeOperand>();
+  op->output_operands->datas.resize(1);
+  op->layer = layer;
+  EXPECT_EQ(layer->Forward(), mortis::InferStatus::kInferSuccess);
+  EXPECT_EQ(op->output_operands->datas[0], input->datas[0]);
+}
+TEST(LayerRegistryDeathTest, InvalidRegistrationAndLookup) {
+  EXPECT_DEATH(mortis::LayerRegisterer::RegisterCreator("test.Registry", CreateRegisteredTestLayer), "already registered");
+  EXPECT_DEATH(mortis::LayerRegisterer::RegisterCreator("test.Null", nullptr), "creator");
+  EXPECT_DEATH(mortis::LayerRegisterer::CreateLayer(nullptr), "op");
+  auto op = std::make_shared<mortis::RuntimeOperator>();
+  op->type = "missing.Type";
+  EXPECT_DEATH(mortis::LayerRegisterer::CreateLayer(op), "Can not find");
+}
+
+TEST(Sigmoid, RegisteredCreationAndNumerics) {
+  auto op = std::make_shared<mortis::RuntimeOperator>(); op->type = "nn.Sigmoid";
+  auto layer = mortis::LayerRegisterer::CreateLayer(op);
+  auto input = std::make_shared<mortis::ftensor>(5);
+  input->Fill(std::vector<float>{-1000.f, -1.f, 0.f, 1.f, 1000.f});
+  std::vector<mortis::sftensor> outputs(1);
+  ASSERT_EQ(layer->Forward({input}, outputs), mortis::InferStatus::kInferSuccess);
+  const auto values = outputs[0]->values();
+  EXPECT_FLOAT_EQ(values[0], 0.f); EXPECT_NEAR(values[1], 0.26894142f, 1e-6f);
+  EXPECT_FLOAT_EQ(values[2], .5f); EXPECT_NEAR(values[3], .73105858f, 1e-6f);
+  EXPECT_FLOAT_EQ(values[4], 1.f);
+  EXPECT_FLOAT_EQ(input->values()[2], 0.f);
+  EXPECT_EQ(layer->Forward({}, outputs), mortis::InferStatus::kInferFailedInputEmpty);
+  std::vector<mortis::sftensor> empty;
+  EXPECT_EQ(layer->Forward({input}, empty), mortis::InferStatus::kInferFailedInputOutSizeMatchError);
 }
