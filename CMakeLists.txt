@@ -21,6 +21,9 @@ target_include_directories(mortis_tensor PUBLIC
 target_link_libraries(mortis_tensor PUBLIC glog::glog ${ARMADILLO_LIBRARIES})
 add_library(mortis_runtime source/runtime/runtime_ir.cpp
     source/layer/details/sigmoid.cpp
+    source/layer/details/relu.cpp
+    source/layer/details/convolution.cpp
+    source/layer/details/maxpooling.cpp
     source/layer/abstract/layer_factory.cpp
     source/layer/abstract/layer.cpp
     source/layer/abstract/param_layer.cpp)

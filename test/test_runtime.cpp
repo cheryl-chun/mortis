@@ -1,3 +1,5 @@
+#include "layer/details/maxpooling.hpp"
+#include "layer/details/convolution.hpp"
 #include "layer/abstract/layer_factory.hpp"
 #include "layer/abstract/param_layer.hpp"
 #include <algorithm>
@@ -162,7 +164,8 @@ mortis::ParseParameterAttrStatus CreateRegisteredTestLayer(
   layer = std::make_shared<TestLayer>();
   return mortis::ParseParameterAttrStatus::kParameterAttrParseSuccess;
 }
-mortis::LayerRegistererWrapper test_registration("test.Registry", CreateRegisteredTestLayer);
+MORTIS_REGISTER_LAYER("test.Registry", CreateRegisteredTestLayer);
+MORTIS_REGISTER_LAYER("test.RegistryAlias", CreateRegisteredTestLayer);
 }
 TEST(LayerRegistry, CreateAndBind) {
   auto op = std::make_shared<mortis::RuntimeOperator>();
@@ -205,4 +208,127 @@ TEST(Sigmoid, RegisteredCreationAndNumerics) {
   EXPECT_EQ(layer->Forward({}, outputs), mortis::InferStatus::kInferFailedInputEmpty);
   std::vector<mortis::sftensor> empty;
   EXPECT_EQ(layer->Forward({input}, empty), mortis::InferStatus::kInferFailedInputOutSizeMatchError);
+}
+
+TEST(LayerRegistry, RegistrationUtilityAliases) {
+  auto op = std::make_shared<mortis::RuntimeOperator>();
+  op->type = "test.RegistryAlias";
+  auto first = mortis::LayerRegisterer::CreateLayer(op);
+  auto second = mortis::LayerRegisterer::CreateLayer(op);
+  ASSERT_NE(first, nullptr);
+  EXPECT_NE(first, second);
+  EXPECT_EQ(first->layer_name(), "test");
+}
+
+TEST(Relu, RegistrationBatchAndInPlace) {
+  auto op = std::make_shared<mortis::RuntimeOperator>(); op->type = "nn.ReLU";
+  auto layer = mortis::LayerRegisterer::CreateLayer(op);
+  auto a = std::make_shared<mortis::ftensor>(2, 3);
+  a->Fill(std::vector<float>{-3, 0, 2, -1, 4, 5});
+  auto b = std::make_shared<mortis::ftensor>(2, 1, 2);
+  b->Fill(std::vector<float>{-1, 2, -3, 4});
+  std::vector<mortis::sftensor> outputs{nullptr, b};
+  ASSERT_EQ(layer->Forward({a, b}, outputs), mortis::InferStatus::kInferSuccess);
+  EXPECT_EQ(outputs[0]->values(), (std::vector<float>{0,0,2,0,4,5}));
+  EXPECT_EQ(outputs[0]->raw_shapes(), a->raw_shapes());
+  EXPECT_EQ(a->values()[0], -3.f);
+  EXPECT_EQ(outputs[1], b);
+  EXPECT_EQ(b->values(), (std::vector<float>{0,2,0,4}));
+}
+TEST(Relu, InvalidInputs) {
+  auto op = std::make_shared<mortis::RuntimeOperator>(); op->type = "nn.ReLU";
+  auto layer = mortis::LayerRegisterer::CreateLayer(op);
+  auto input = std::make_shared<mortis::ftensor>(3);
+  std::vector<mortis::sftensor> outputs(1);
+  EXPECT_EQ(layer->Forward({}, outputs), mortis::InferStatus::kInferFailedInputEmpty);
+  EXPECT_EQ(layer->Forward({nullptr}, outputs), mortis::InferStatus::kInferFailedInputEmpty);
+  std::vector<mortis::sftensor> empty;
+  EXPECT_EQ(layer->Forward({input}, empty), mortis::InferStatus::kInferFailedInputOutSizeMatchError);
+  outputs[0] = std::make_shared<mortis::ftensor>(2);
+  EXPECT_EQ(layer->Forward({input}, outputs), mortis::InferStatus::kInferFailedShapeParameterError);
+}
+
+TEST(Convolution, DenseAndGroupedDilated) {
+  mortis::ConvolutionLayer conv(1,1,2,2,0,0,1,1,1,true);
+  conv.set_weights(std::vector<float>{1,2,3,4}); conv.set_bias(std::vector<float>{1});
+  auto x=std::make_shared<mortis::ftensor>(1,3,3);
+  x->Fill(std::vector<float>{1,2,3,4,5,6,7,8,9});
+  std::vector<mortis::sftensor> y(1);
+  ASSERT_EQ(conv.Forward({x},y),mortis::InferStatus::kInferSuccess);
+  EXPECT_EQ(y[0]->values(),(std::vector<float>{38,48,68,78}));
+  mortis::ConvolutionLayer grouped(2,2,2,2,0,0,1,1,2,false,2,2);
+  grouped.set_weights(std::vector<float>{1,1,1,1,2,2,2,2});
+  auto z=std::make_shared<mortis::ftensor>(2,3,3);
+  z->Fill(std::vector<float>{1,2,3,4,5,6,7,8,9,1,2,3,4,5,6,7,8,9});
+  y={nullptr}; ASSERT_EQ(grouped.Forward({z},y),mortis::InferStatus::kInferSuccess);
+  EXPECT_EQ(y[0]->values(),(std::vector<float>{20,40}));
+}
+TEST(Convolution, RegisteredCreationAndValidation) {
+  auto op=std::make_shared<mortis::RuntimeOperator>(); op->type="nn.Conv2d";
+  for (const char* key : {"in_channels","out_channels","groups"}) op->params[key]=std::make_shared<mortis::RuntimeParameterInt>(1);
+  for (const char* key : {"kernel_size","stride","dilation"}) op->params[key]=std::make_shared<mortis::RuntimeParameterIntArray>(std::vector<int>{1,1});
+  op->params["padding"]=std::make_shared<mortis::RuntimeParameterIntArray>(std::vector<int>{1,1});
+  op->params["bias"]=std::make_shared<mortis::RuntimeParameterBool>(false);
+  op->params["padding_mode"]=std::make_shared<mortis::RuntimeParameterString>("zeros");
+  auto w=std::make_shared<mortis::RuntimeAttribute>(); w->shape={1,1,1,1}; w->type=mortis::RuntimeDataType::kTypeFloat32;
+  float value=2; w->weight_data.resize(sizeof(value)); std::memcpy(w->weight_data.data(),&value,sizeof(value)); op->attribute["weight"]=w;
+  auto layer=mortis::LayerRegisterer::CreateLayer(op);
+  auto x=std::make_shared<mortis::ftensor>(1,1,1); x->Fill(3.f);
+  std::vector<mortis::sftensor> y(1);
+  ASSERT_EQ(layer->Forward({x},y),mortis::InferStatus::kInferSuccess);
+  EXPECT_EQ(y[0]->values(),(std::vector<float>{0,0,0,0,6,0,0,0,0}));
+  EXPECT_EQ(layer->Forward({nullptr},y),mortis::InferStatus::kInferFailedInputEmpty);
+  std::shared_ptr<mortis::Layer> result;
+  op->params.erase("groups");
+  EXPECT_EQ(mortis::ConvolutionLayer::GetInstance(op,result),mortis::ParseParameterAttrStatus::kParameterMissingGroups);
+}
+
+TEST(Convolution, StrideBatchAndErrors) {
+  mortis::ConvolutionLayer conv(1,1,1,1,0,0,2,2,1,false);
+  conv.set_weights(std::vector<float>{2});
+  auto x=std::make_shared<mortis::ftensor>(1,3,3);
+  x->Fill(std::vector<float>{1,2,3,4,5,6,7,8,9});
+  std::vector<mortis::sftensor> y(2);
+  ASSERT_EQ(conv.Forward({x,x},y),mortis::InferStatus::kInferSuccess);
+  EXPECT_EQ(y[0]->values(),(std::vector<float>{2,6,14,18}));
+  EXPECT_EQ(y[1]->values(),y[0]->values());
+  EXPECT_EQ(conv.Forward({x},y),mortis::InferStatus::kInferFailedInputOutSizeMatchError);
+  auto wrong=std::make_shared<mortis::ftensor>(2,3,3);
+  y.resize(1);
+  EXPECT_EQ(conv.Forward({wrong},y),mortis::InferStatus::kInferFailedChannelParameterError);
+  EXPECT_THROW((mortis::ConvolutionLayer(1,2,1,1,0,0,1,1,2,false)),std::invalid_argument);
+}
+
+TEST(MaxPooling, NegativePaddingBatchAndCeil) {
+  mortis::MaxPoolingLayer pool(1,1,2,2,2,2);
+  auto x=std::make_shared<mortis::ftensor>(1,3,3);
+  x->Fill(std::vector<float>{-1,-2,-3,-4,-5,-6,-7,-8,-9});
+  std::vector<mortis::sftensor> y(2);
+  ASSERT_EQ(pool.Forward({x,x},y),mortis::InferStatus::kInferSuccess);
+  EXPECT_EQ(y[0]->values(),(std::vector<float>{-1,-2,-4,-5}));
+  EXPECT_EQ(y[1]->values(),y[0]->values());
+  mortis::MaxPoolingLayer ceil(0,0,2,2,2,2,1,1,true);
+  y.resize(1);
+  ASSERT_EQ(ceil.Forward({x},y),mortis::InferStatus::kInferSuccess);
+  EXPECT_EQ(y[0]->values(),(std::vector<float>{-1,-3,-7,-9}));
+  mortis::MaxPoolingLayer dilated(0,0,2,2,1,1,2,2);
+  y={nullptr}; ASSERT_EQ(dilated.Forward({x},y),mortis::InferStatus::kInferSuccess);
+  EXPECT_EQ(y[0]->values(),(std::vector<float>{-1}));
+}
+TEST(MaxPooling, RegistryAndValidation) {
+  auto op=std::make_shared<mortis::RuntimeOperator>();op->type="nn.MaxPool2d";
+  for (const char* key : {"kernel_size","stride"}) op->params[key]=std::make_shared<mortis::RuntimeParameterIntArray>(std::vector<int>{2,2});
+  op->params["padding"]=std::make_shared<mortis::RuntimeParameterIntArray>(std::vector<int>{0,0});
+  auto layer=mortis::LayerRegisterer::CreateLayer(op);
+  auto x=std::make_shared<mortis::ftensor>(2,2,2);
+  x->Fill(std::vector<float>{1,2,3,4,-1,-2,-3,-4});
+  std::vector<mortis::sftensor> y(1);
+  ASSERT_EQ(layer->Forward({x},y),mortis::InferStatus::kInferSuccess);
+  EXPECT_EQ(y[0]->values(),(std::vector<float>{4,-1}));
+  EXPECT_EQ(layer->Forward({nullptr},y),mortis::InferStatus::kInferFailedInputEmpty);
+  std::vector<mortis::sftensor> empty;
+  EXPECT_EQ(layer->Forward({x},empty),mortis::InferStatus::kInferFailedInputOutSizeMatchError);
+  op->params["return_indices"]=std::make_shared<mortis::RuntimeParameterBool>(true);
+  std::shared_ptr<mortis::Layer> result;
+  EXPECT_EQ(mortis::MaxPoolingLayer::GetInstance(op,result),mortis::ParseParameterAttrStatus::kParameterMissingUnknown);
 }

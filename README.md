@@ -725,3 +725,57 @@ ctest --test-dir build/cmake --output-on-failure
 与参考代码一致，基类不是纯虚类；未覆盖的计算或权重接口通过 LOG(FATAL) 报错。具体算子覆盖带输入输出的 Forward 即可；若需直接调用派生对象的无参重载，应添加 using Layer::Forward（通过 Layer 指针调用不需要）。ParamLayer 的连续数组设置要求先初始化参数空间，元素总数必须匹配；空参数空间允许设置空数组。
 
 此阶段只实现算子基类与参数管理，不自动创建具体算子或注册工厂，RuntimeGraph::Build 也不会自动绑定 layer。测试覆盖虚函数分派、节点引用释放以及权重和偏置填充。
+
+## 算子注册工具
+
+`layer/abstract/layer_factory.hpp` 提供 `LayerRegistererWrapper` 和简写宏 `MORTIS_REGISTER_LAYER`。Wrapper 构造时调用 RegisterCreator，宏为它生成具有文件内部链接的静态对象。放在算子 `.cpp` 的命名空间作用域，每行写一次：
+
+```cpp
+MORTIS_REGISTER_LAYER("your.OperatorType", YourLayer::GetInstance);
+```
+
+类型字符串必须与 PNNX 的节点 type 一致。GetInstance 必须符合 LayerRegisterer::Creator 签名。注册只保存创建函数；每次 CreateLayer 调用创建函数生成实例，再绑定节点弱引用。重复 key 会报错，不应同时使用手动注册和宏注册同一个类型。
+
+宏不会强制链接静态库中的编译单元。仅含静态注册对象的文件仍需被显式链接或由初始化入口引用。内置 nn.Sigmoid 目前保留注册表中的显式函数引用，避免静态库裁剪，不能再次用宏注册相同 key。自定义注册在启动阶段完成，不支持并发修改注册表。
+
+## ReLU 算子
+
+`ReluLayer` 定义于 `include/layer/details/relu.hpp`，实现于 `source/layer/details/relu.cpp`，逐元素计算 `y = x > 0 ? x : 0`。作为无参数 CPU 算子，创建时无需读取权重。
+
+内置注册 key 为 `nn.ReLU`，通过注册表显式引用 GetInstance，保证静态库链接时包含实现，不要再次用宏注册相同 key：
+
+```cpp
+node->type = "nn.ReLU";
+node->layer = mortis::LayerRegisterer::CreateLayer(node);
+```
+
+Forward 要求输入非空，输出列表长度与输入相同；输出位置为空时自动创建同形状 Tensor，已有输出必须形状匹配。支持批量输入和同一个 Tensor 上的原地计算；通常输出独立时不会修改输入。当前不处理跨样本交叉别名。测试覆盖注册、正负值和零、形状、批量、原地计算及非法输入。RuntimeGraph::Build 尚不自动创建 Layer。
+
+## Conv2d 卷积算子
+
+`ConvolutionLayer` 位于 `include/layer/details/convolution.hpp` 和 `source/layer/details/convolution.cpp`，注册 key 为 `nn.Conv2d`。沿用第六章的参数化算子接口，目前采用 CPU 直接循环实现，不使用 CUDA 或 im2col/GEMM。
+
+输入列表中的每个 Tensor 是一个 CHW 样本。支持多输入/输出通道、矩形卷积核、分别设置高宽的 stride、对称零 padding、dilation、groups（包括 depthwise）和可选 bias。计算采用深度学习中的互相关，不翻转卷积核。
+
+权重从 PNNX 的 `[out_channels, in_channels/groups, kernel_h, kernel_w]` 行主序数据加载，每个输出通道存为一个 Tensor。偏置形状为 `[out_channels]`。
+
+创建函数要求 in_channels、out_channels、groups 为整数；kernel_size、padding、stride、dilation 为长度为 2 的整数数组；bias 为布尔值，padding_mode 为字符串 zeros。验证通道整除关系、参数取值及 float32 权重和偏置的类型、形状、字节数，失败返回对应解析状态。暂不支持字符串 same/valid padding、reflect/replicate/circular padding 或量化。
+
+输出高度为 `floor((H + 2*padding_h - dilation_h*(kernel_h-1) - 1)/stride_h) + 1`，宽度同理。输出列表长度必须等于输入样本数；空输出位置自动分配，已有 Tensor 必须匹配形状。先完成所有样本计算再写入输出，避免读写别名影响计算。构图仍不会自动创建或执行 Layer。
+
+```cpp
+node->type = "nn.Conv2d";
+node->layer = mortis::LayerRegisterer::CreateLayer(node);
+```
+
+测试覆盖手算卷积结果、偏置、分组/深度卷积、空洞、padding、stride、批量、注册创建及非法参数。直接循环版本用于验证正确性，后续可优化为 im2col + GEMM。
+
+## MaxPool2d 最大池化
+
+`MaxPoolingLayer` 实现位于 `source/layer/details/maxpooling.cpp`，接口位于 `include/layer/details/maxpooling.hpp`，内置注册 key 为 `nn.MaxPool2d`。参考第六章，采用 CPU 滑动窗口，在每个通道独立取最大值，不改变通道数，不需要权重。
+
+支持矩形 kernel/stride、对称 padding、dilation、ceil_mode 和批量。padding 视为负无穷，保证全负输入结果正确。默认输出尺寸向下取整；ceil_mode 向上取整并排除完全从右侧 padding 开始的窗口。输出列表长度需匹配输入，空输出位置自动分配，已有输出需形状一致。
+
+GetInstance 要求 kernel_size、stride、padding 为长度为 2 的整数数组；dilation 可省略（默认 1），ceil_mode 可省略（默认 false）。不支持 return_indices=true，多输出图仍不支持。内置注册使用显式函数引用保证静态库链接。
+
+测试覆盖全负数与 padding、ceil_mode、dilation、多通道、批量、注册及错误输入。平均池化和自适应池化不在本次实现范围内。
